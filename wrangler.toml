@@ -1,0 +1,7 @@
+name = "spaces"
+main = "worker.js"
+compatibility_date = "2026-11-27"
+
+[[kv_namespaces]]
+binding = "SPACES"
+id = "1e822b1bc2684a7ea5208e6aca5574c4"
