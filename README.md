@@ -45,7 +45,7 @@ QuickSpace turns any browser or terminal into an instant, temporary dropbox:
 
 
 
-* **PIN & Direct URL Access:** Auto-generates a 4-digit PIN (or accepts a custom alphanumeric PIN) accessible at `https://<your-url>/<PIN>`.
+* **PAuto & Custom PINs + Direct URL Access:** Automatically generates a 4-digit PIN for speed, or lets you set your own custom PIN (up to 16 characters using letters, numbers, `-`, and `_`, case-insensitive) accessible at `https://spaces.aryanrehman12104.workers.dev/<PIN>`.
 
 * **Terminal-First Access (`curl` / `wget` / PowerShell):** Detects CLI `User-Agent` headers (or requests to `/raw/:pin`) and returns raw plain text—no browser required.
 
@@ -285,4 +285,4 @@ Open `http://localhost:8787` in your browser. All KV reads/writes are stored loc
 
 
 
-A 4-digit PIN only has 10,000 possible combinations. Treat QuickSpace as a **temporary public scratchpad**—keep expiration times short, use **Delete after open** when possible, and **never** paste passwords, API keys, or `.env` files.
+An auto-generated 4-digit PIN only has 10,000 possible combinations. For better privacy, you can set a **longer custom PIN** (up to 16 characters using letters, numbers, `-`, and `_`), which makes your space significantly harder to guess. Even with a custom PIN, treat QuickSpace as a **temporary scratchpad**—keep expiration times short, enable **Delete after open** when possible, and **never** paste passwords, API keys, or `.env` files.
