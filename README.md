@@ -45,7 +45,7 @@ QuickSpace turns any browser or terminal into an instant, temporary dropbox:
 
 
 
-* **PAuto & Custom PINs + Direct URL Access:** Automatically generates a 4-digit PIN for speed, or lets you set your own custom PIN (up to 16 characters using letters, numbers, `-`, and `_`, case-insensitive) accessible at `https://spaces.aryanrehman12104.workers.dev/<PIN>`.
+* **Auto & Custom PINs + Direct URL Access:** Automatically generates a 4-digit PIN for speed, or lets you set your own custom PIN (up to 16 characters using letters, numbers, `-`, and `_`, case-insensitive) accessible at `https://spaces.aryanrehman12104.workers.dev/<PIN>`.
 
 * **Terminal-First Access (`curl` / `wget` / PowerShell):** Detects CLI `User-Agent` headers (or requests to `/raw/:pin`) and returns raw plain text—no browser required.
 
