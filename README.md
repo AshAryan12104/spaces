@@ -2,7 +2,7 @@
 
 A lightweight, zero-dependency, PIN-based clipboard for moving code and text between devices. No logins, no cables, no messaging apps.
 
-**Live demo:** [https://spaces.aryanrehman12104.workers.dev/](https://spaces.aryanrehman12104.workers.dev/)
+**Live demo:** [https://spaces.ash16.workers.dev/](https://spaces.ash16.workers.dev/)
 
 Built as a single-file **Cloudflare Worker** backed by **Workers KV** with automatic TTL expiry, terminal (`curl`) support, auto-extension file downloads, optional two-way editing, and optional burn-after-reading.
 
