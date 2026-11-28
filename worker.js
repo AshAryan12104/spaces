@@ -1,121 +1,195 @@
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/^\/+|\/+$/g, "");
-    const ua = request.headers.get("user-agent") || "";
-    const isCli = /curl|wget|powershell|httpie|libcurl|fetch/i.test(ua);
+const MAX_BYTES = 100 * 1024;
+const MAX_PIN_LEN = 16;
+const CLI_UA = /^(curl|wget|httpie|libcurl)\b|powershell/i;
 
-    // 1. Create a new space: POST /api
-    if (request.method === "POST" && path === "api") {
-      try {
-        const { code, pin: customPin, ttl = 600, burn = false } = await request.json();
-        if (!code || typeof code !== "string") {
-          return json({ error: "Code cannot be empty" }, 400);
-        }
-        if (code.length > 100000) {
-          return json({ error: "Max size is 100 KB" }, 413);
-        }
-
-        const safeTtl = Math.min(Math.max(Number(ttl) || 600, 60), 86400);
-        let pin = "";
-
-        if (customPin && customPin.trim()) {
-          pin = customPin.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 16);
-          if (!pin) return json({ error: "Use letters or numbers for PIN" }, 400);
-        } else {
-          for (let i = 0; i < 6; i++) {
-            const candidate = String(Math.floor(1000 + Math.random() * 9000));
-            if (!(await env.SPACES.get(candidate))) {
-              pin = candidate;
-              break;
-            }
-          }
-          if (!pin) pin = String(Math.floor(100000 + Math.random() * 900000));
-        }
-
-        await env.SPACES.put(pin, JSON.stringify({ code, burn: Boolean(burn) }), {
-          expirationTtl: safeTtl,
-        });
-
-        return json({ pin, ttl: safeTtl });
-      } catch (err) {
-        return json({ error: err.message || "Invalid request" }, 400);
-      }
-    }
-
-    // 2. Update an existing space (Two-Way Sync): PUT /api/:pin
-    if (request.method === "PUT" && path.startsWith("api/")) {
-      try {
-        const pin = path.slice(4).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 16);
-        if (!pin) return json({ error: "Missing PIN" }, 400);
-
-        const { code, ttl = 600, burn = false } = await request.json();
-        if (!code || typeof code !== "string") {
-          return json({ error: "Code cannot be empty" }, 400);
-        }
-        if (code.length > 100000) {
-          return json({ error: "Max size is 100 KB" }, 413);
-        }
-
-        const safeTtl = Math.min(Math.max(Number(ttl) || 600, 60), 86400);
-        await env.SPACES.put(pin, JSON.stringify({ code, burn: Boolean(burn) }), {
-          expirationTtl: safeTtl,
-        });
-
-        return json({ pin, ttl: safeTtl, updated: true });
-      } catch (err) {
-        return json({ error: err.message || "Failed to update space" }, 400);
-      }
-    }
-
-    // 3. Fetch space as JSON: GET /api/:pin
-    if (request.method === "GET" && path.startsWith("api/")) {
-      const pin = path.slice(4).trim().toLowerCase();
-      if (!pin) return json({ error: "Missing PIN" }, 400);
-
-      const raw = await env.SPACES.get(pin);
-      if (!raw) return json({ error: "Space not found or expired" }, 404);
-
-      const data = JSON.parse(raw);
-      if (data.burn) {
-        await env.SPACES.delete(pin);
-      }
-      return json({ code: data.code, burned: data.burn });
-    }
-
-    // 4. Terminal / Raw plain-text access: GET /raw/:pin OR CLI User-Agent on GET /:pin
-    if (request.method === "GET" && (path.startsWith("raw/") || (path && isCli))) {
-      const pin = (path.startsWith("raw/") ? path.slice(4) : path).trim().toLowerCase();
-      const raw = await env.SPACES.get(pin);
-      if (!raw) {
-        return new Response("Space not found or expired\n", {
-          status: 404,
-          headers: { "content-type": "text/plain;charset=UTF-8" },
-        });
-      }
-
-      const data = JSON.parse(raw);
-      if (data.burn) {
-        await env.SPACES.delete(pin);
-      }
-      return new Response(data.code, {
-        headers: { "content-type": "text/plain;charset=UTF-8" },
-      });
-    }
-
-    // 5. Serve Web UI
-    return new Response(HTML, {
-      headers: { "content-type": "text/html;charset=UTF-8" },
-    });
-  },
+const BASE_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "cache-control": "no-store",
 };
+
+const HTML_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+  "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+const cleanPin = (s) =>
+  String(s ?? "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, MAX_PIN_LEN);
+
+const clampTtl = (ttl) => Math.min(Math.max(Number(ttl) || 600, 60), 86400);
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: { ...BASE_HEADERS, "content-type": "application/json" },
   });
 }
+
+function text(body, status = 200) {
+  return new Response(body, {
+    status,
+    headers: { ...BASE_HEADERS, "content-type": "text/plain;charset=UTF-8" },
+  });
+}
+
+function randomDigits(n) {
+  const max = 10 ** n;
+  const min = n === 4 ? 1000 : 10 ** (n - 1);
+  const r = crypto.getRandomValues(new Uint32Array(1))[0];
+  return String(min + (r % (max - min)));
+}
+
+async function rateLimited(env, request, bucket) {
+  if (!env.LIMITER) return false;
+  const ip = request.headers.get("cf-connecting-ip") || "unknown";
+  try {
+    const { success } = await env.LIMITER.limit({ key: bucket + ":" + ip });
+    return !success;
+  } catch {
+    return false; // fail open if the binding misbehaves
+  }
+}
+
+async function readBody(request) {
+  const raw = await request.text();
+  if (raw.length > MAX_BYTES * 2) return { error: "Request too large", status: 413 };
+  try {
+    return { body: JSON.parse(raw) };
+  } catch {
+    return { error: "Invalid JSON", status: 400 };
+  }
+}
+
+function validateCode(code) {
+  if (!code || typeof code !== "string") return { error: "Code cannot be empty", status: 400 };
+  if (new TextEncoder().encode(code).length > MAX_BYTES) return { error: "Max size is 100 KB", status: 413 };
+  return null;
+}
+
+// Read a space; deletes it first if burn-after-reading is set.
+async function take(env, pin) {
+  if (!pin) return null;
+  const raw = await env.SPACES.get(pin);
+  if (!raw) return null;
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (data.burn) await env.SPACES.delete(pin);
+  return data;
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/^\/+|\/+$/g, "");
+    const method = request.method;
+    const ua = request.headers.get("user-agent") || "";
+    const isCli = CLI_UA.test(ua);
+
+    // 1. Create: POST /api
+    if (method === "POST" && path === "api") {
+      if (await rateLimited(env, request, "w")) return json({ error: "Too many requests" }, 429);
+
+      const parsed = await readBody(request);
+      if (parsed.error) return json({ error: parsed.error }, parsed.status);
+      const { code, pin: customPin, ttl, burn = false, editable = true } = parsed.body || {};
+
+      const bad = validateCode(code);
+      if (bad) return json({ error: bad.error }, bad.status);
+
+      const safeTtl = clampTtl(ttl);
+      let pin = "";
+
+      if (typeof customPin === "string" && customPin.trim()) {
+        pin = cleanPin(customPin);
+        if (!pin) return json({ error: "Use letters or numbers for PIN" }, 400);
+        // Do not silently overwrite someone else's space.
+        if (await env.SPACES.get(pin)) return json({ error: "That PIN is already in use" }, 409);
+      } else {
+        for (const digits of [4, 4, 4, 4, 4, 6, 6, 8]) {
+          const candidate = randomDigits(digits);
+          if (!(await env.SPACES.get(candidate))) {
+            pin = candidate;
+            break;
+          }
+        }
+        if (!pin) return json({ error: "Could not allocate a PIN, try again" }, 503);
+      }
+
+      const record = { code, burn: Boolean(burn), editable: Boolean(editable) };
+      await env.SPACES.put(pin, JSON.stringify(record), { expirationTtl: safeTtl });
+      return json({ pin, ttl: safeTtl, editable: record.editable });
+    }
+
+    // 2. Update: PUT /api/:pin (only existing, editable spaces)
+    if (method === "PUT" && path.startsWith("api/")) {
+      if (await rateLimited(env, request, "w")) return json({ error: "Too many requests" }, 429);
+
+      const pin = cleanPin(path.slice(4));
+      if (!pin) return json({ error: "Missing PIN" }, 400);
+
+      const parsed = await readBody(request);
+      if (parsed.error) return json({ error: parsed.error }, parsed.status);
+      const { code, ttl } = parsed.body || {};
+
+      const bad = validateCode(code);
+      if (bad) return json({ error: bad.error }, bad.status);
+
+      const existingRaw = await env.SPACES.get(pin);
+      if (!existingRaw) return json({ error: "Space not found or expired" }, 404);
+      let existing;
+      try {
+        existing = JSON.parse(existingRaw);
+      } catch {
+        return json({ error: "Space not found or expired" }, 404);
+      }
+      if (existing.editable === false) return json({ error: "This space is read-only" }, 403);
+
+      const safeTtl = clampTtl(ttl);
+      await env.SPACES.put(
+        pin,
+        JSON.stringify({ code, burn: Boolean(existing.burn), editable: true }),
+        { expirationTtl: safeTtl }
+      );
+      return json({ pin, ttl: safeTtl, updated: true });
+    }
+
+    // 3. Fetch as JSON: GET /api/:pin
+    if (method === "GET" && path.startsWith("api/")) {
+      if (await rateLimited(env, request, "r")) return json({ error: "Too many requests" }, 429);
+      const pin = cleanPin(path.slice(4));
+      if (!pin) return json({ error: "Missing PIN" }, 400);
+
+      const data = await take(env, pin);
+      if (!data) return json({ error: "Space not found or expired" }, 404);
+      return json({ code: data.code, burned: Boolean(data.burn), editable: data.editable !== false });
+    }
+
+    // 4. Raw text: GET /raw/:pin, or a CLI user-agent on GET /:pin
+    if (method === "GET" && (path.startsWith("raw/") || (path && isCli))) {
+      if (await rateLimited(env, request, "r")) return text("Too many requests\n", 429);
+      const pin = cleanPin(path.startsWith("raw/") ? path.slice(4) : path);
+
+      const data = await take(env, pin);
+      if (!data) return text("Space not found or expired\n", 404);
+      return text(data.code);
+    }
+
+    if (method !== "GET" && method !== "HEAD") return text("Method not allowed\n", 405);
+
+    // 5. Web UI
+    return new Response(HTML, {
+      headers: {
+        ...BASE_HEADERS,
+        "content-type": "text/html;charset=UTF-8",
+        "content-security-policy": HTML_CSP,
+        "x-frame-options": "DENY",
+      },
+    });
+  },
+};
 
 const HTML = String.raw`<!DOCTYPE html>
 <html lang="en">
@@ -184,12 +258,14 @@ const HTML = String.raw`<!DOCTYPE html>
       <option value="3600">1 hour</option>
     </select>
     <label class="chk"><input type="checkbox" id="burn"> Delete after open</label>
+    <label class="chk"><input type="checkbox" id="editable" checked> Allow edits</label>
     <button class="upd" id="updateBtn" onclick="updateSpace()">Update Space</button>
     <button onclick="createSpace()">Create Space</button>
   </div>
 
 <script>
   const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
   let activePin = "";
 
   function showBanner(html, type) {
@@ -246,18 +322,19 @@ const HTML = String.raw`<!DOCTYPE html>
         code: code,
         pin: $("customPin").value,
         ttl: Number($("ttl").value),
-        burn: $("burn").checked
+        burn: $("burn").checked,
+        editable: $("editable").checked
       })
     });
     const data = await res.json();
-    if (!res.ok) return showBanner(data.error || "Failed to save.", "err");
+    if (!res.ok) return showBanner(esc(data.error || "Failed to save."), "err");
 
-    setActivePin(data.pin);
+    setActivePin(data.editable ? data.pin : "");
     const link = location.origin + "/" + data.pin;
     const file = detectFilename(code);
     showBanner(
-      'Space created! PIN: <span class="pin-big">' + data.pin + '</span> &nbsp; <span style="color:#8b949e">(' + link + ')</span><br>' +
-      'Terminal: <code class="cmd">curl -s ' + link + ' &gt; ' + file + '</code>',
+      'Space created! PIN: <span class="pin-big">' + esc(data.pin) + '</span> &nbsp; <span style="color:#8b949e">(' + esc(link) + ')</span><br>' +
+      'Terminal: <code class="cmd">curl -s ' + esc(link) + ' &gt; ' + esc(file) + '</code>',
       "ok"
     );
   }
@@ -277,9 +354,9 @@ const HTML = String.raw`<!DOCTYPE html>
       })
     });
     const data = await res.json();
-    if (!res.ok) return showBanner(data.error || "Failed to update.", "err");
+    if (!res.ok) return showBanner(esc(data.error || "Failed to update."), "err");
 
-    showBanner('Updated space <b>' + data.pin + '</b>. Same PIN is live with your changes.', "ok");
+    showBanner('Updated space <b>' + esc(data.pin) + '</b>. Same PIN is live with your changes.', "ok");
   }
 
   async function openSpace(overridePin) {
@@ -289,13 +366,13 @@ const HTML = String.raw`<!DOCTYPE html>
 
     const res = await fetch("/api/" + encodeURIComponent(pin));
     const data = await res.json();
-    if (!res.ok) return showBanner(data.error || "Not found.", "err");
+    if (!res.ok) return showBanner(esc(data.error || "Not found."), "err");
 
     $("code").value = data.code;
     refreshDownloadLabel();
-    setActivePin(data.burned ? "" : pin);
+    setActivePin(data.burned || data.editable === false ? "" : pin);
     showBanner(
-      "Loaded space <b>" + pin + "</b>" + (data.burned ? " (deleted after opening)." : ". Edit and click Update to sync back."),
+      "Loaded space <b>" + esc(pin) + "</b>" + (data.burned ? " (deleted after opening)." : data.editable === false ? " (read-only)." : ". Edit and click Update to sync back."),
       "ok"
     );
   }
@@ -303,7 +380,8 @@ const HTML = String.raw`<!DOCTYPE html>
   async function copyCode() {
     const text = $("code").value;
     if (!text) return;
-    await navigator.clipboard.writeText(text);
+    try { await navigator.clipboard.writeText(text); }
+    catch { $("code").select(); document.execCommand("copy"); }
     const btn = $("copyBtn");
     btn.textContent = "Copied!";
     setTimeout(() => (btn.textContent = "Copy Code"), 1500);
